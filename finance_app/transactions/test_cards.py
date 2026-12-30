@@ -15,6 +15,51 @@ from finance_app.transactions.services.card_reconciliation import allocate_payme
 
 
 class CardParserTests(SimpleTestCase):
+    def test_car_and_pet_merchants(self):
+        from finance_app.transactions.services.card_statements import movement_kind
+        self.assertEqual(movement_kind('SEGURO AUTOMOVIL'), 'purchase')
+        self.assertEqual(movement_kind('CUOTA DE SEGURO'), 'fee')
+        for name in ['BOLD*LAIKA', 'Clínica Veterinaria', 'MOVET', 'PERROS Y GATOS', 'PET SHOP', 'AGROCAMPO']:
+            self.assertEqual(merchant_category(name)[1], 'mascota')
+        for name in ['TERPEL', 'CITY PARKING', 'EDS CENTRO', 'PEAJE', 'SOAT', 'TULLANTA', 'Taller mecánico']:
+            self.assertEqual(merchant_category(name)[1], 'carro')
+        self.assertEqual(merchant_category('DEVOLUCION LAIKA', 'refund')[1], 'mascota')
+        self.assertEqual(merchant_category('PAGO TERPEL', 'payment')[1], 'financieros')
+        self.assertEqual(merchant_category('INTERESES MOVET', 'interest')[1], 'financieros')
+        for name in ['UBER TRIP', 'DIDI RIDES', 'CABIFY']:
+            self.assertEqual(merchant_category(name)[1], 'transporte')
+        for name in ['PERROS CALIENTES', 'CARULLA', 'CARPETS', 'SPEEDS']:
+            self.assertNotIn(merchant_category(name)[1], ('carro', 'mascota'))
+
+    def test_bogota_document_number_and_itemised_costs(self):
+        text = """Nro. 2025010101TC0000009876
+Tarjeta Número 1111 **** **** 4321
+Fecha Facturación Fecha Límite de Pago
+07/01/2025 25/01/2025
+000001 EDS CENTRO 05/12/2024 06/12/2024 01 1,000 24.000 0 00 0
+000002 PAGO BANCA MOVIL 02/01/2025 02/01/2025 00 900 0.000 0 00 0
+000003 LAIKA 03/01/2025 03/01/2025 00 100 0.000 0 00 0
+000004 CUOTA DE MANEJO 07/01/2025 07/01/2025 00 50 0.000 50 00 0
+000005 SEG DEUD CLASICA 07/01/2025 07/01/2025 00 10 0.000 10 00 0
+000006 GMF CUATRO POR MIL 07/01/2025 07/01/2025 00 2 0.000 2 00 0
++ Compras 0 Saldo Anterior 0
+- Pagos y Créditos 1,000
++ Compras 1,000
++ Otros cargos y débitos (3) 60 + Otros cargos y débitos (3) 62
+= Pago Total 62"""
+        parsed = parse_card_pages([text])
+        self.assertEqual(parsed['last4'], '4321')
+        self.assertEqual(parsed['statement_number'], '2025010101TC0000009876')
+        self.assertEqual(parsed['period_end'], date(2025,1,7))
+        self.assertEqual([(r['kind'],r['amount']) for r in parsed['rows']],
+                         [('purchase',1000),('payment',-900),('refund',-100),('fee',50),('fee',10),('tax',2)])
+        self.assertEqual(len(parsed['validation_notes']),1)
+        partial = parse_card_pages([text.replace('(3) 62', '(3) 72')])
+        self.assertEqual(partial['rows'][-1]['amount'],10)
+        discrepancy = parse_card_pages([text.replace('+ Compras 1,000', '+ Compras 1,500')])
+        self.assertEqual(len(discrepancy['rows']),6)
+        self.assertTrue(any('Diferencia' in n for n in discrepancy['validation_notes']))
+
     def test_education_institutions_and_platforms_are_not_general_shopping(self):
         from finance_app.core.services.classification import refine_movement_type
         for text in ['GIMNASIO MODERNO CASTILLA','Compra GIMNASIO MODERNO CASTIL','UNAD','PAYPAL *PREPLY INC','PAYPAL *UDEMY']:
@@ -196,6 +241,25 @@ class CardLedgerTests(TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.context['purchase_total'],100)
         self.assertEqual(Transaction.objects.count(),0)
+
+    def test_statement_search_and_car_pet_filters(self):
+        number = '2025010101TC0000009876'
+        statement=CardStatement.objects.create(card=self.card,statement_number=number,period_start=date(2025,1,1),period_end=date(2025,1,31))
+        other=CreditCard.objects.create(user=self.other,bank='Banco de Bogotá',last4='8888')
+        CardStatement.objects.create(card=other,statement_number=number,period_start=date(2025,1,1),period_end=date(2025,1,31))
+        response=self.client.get('/cards/?statement_number=9876')
+        self.assertEqual(list(response.context['statements']),[statement])
+        self.assertContains(response,number)
+        self.assertFalse(self.client.get('/cards/?statement_number=9875').context['statements'])
+        for category, label in [('carro','Carro'),('mascota','Mascota')]:
+            row=CardMovement.objects.create(card=self.card,date=date(2025,1,2),amount=150,kind='purchase',description='Comercio',fingerprint=category)
+            self.client.post(f'/cards/movements/{row.pk}/classify/',{'category':category,'merchant':'Comercio'})
+            response=self.client.get('/cards/',{'category':category})
+            self.assertEqual(response.context['expense_total'],150)
+            self.assertEqual(response.context['chart_data']['categories']['labels'],[label])
+            book=load_workbook(BytesIO(self.client.get('/cards/',{'category':category,'export':'1'}).content))
+            self.assertEqual(book['Consumos']['G2'].value,label)
+            self.assertEqual(book['Extractos']['L2'].value,number)
 
     def test_card_workbook_is_filtered_private_and_has_real_cells(self):
         CardMovement.objects.create(card=self.card,date=date(2026,1,2),kind='purchase',amount=100,description='=1+1',merchant='Apple',category='tecnologia',fingerprint='p1')

@@ -49,6 +49,9 @@ def cards(request):
     start,end=_dates(month)
     if start:
         movements=movements.filter(date__gte=start,date__lt=end);statements=statements.filter(period_end__gte=start,period_end__lt=end);bank=bank.filter(date__gte=start,date__lt=end)
+    statement_number=request.GET.get('statement_number','').strip()[:40]
+    if statement_number:
+        statements=statements.filter(statement_number__icontains=statement_number)
     expense=movements.filter(kind__in=EXPENSE_KINDS)
     category=request.GET.get('category','');merchant=request.GET.get('merchant','').strip()
     if category:expense=expense.filter(category=category)
@@ -77,15 +80,15 @@ def cards(request):
              [(a.pk,a.bank_transaction_id,a.bank_transaction.date,a.card_payment_id,a.card_payment.date,str(a.card_payment.card),a.amount,a.bank_transaction.currency,a.method,a.notes) for a in allocations]),
             ('Gastos asociados',['pago_cuenta_id','fecha_pago','gasto_tarjeta_id','fecha_compra','comercio','valor_asociado','moneda','nota'],
              [(a.bank_transaction_id,a.bank_transaction.date,a.card_expense_id,a.card_expense.date,a.card_expense.merchant,a.amount,a.bank_transaction.currency,a.notes) for a in CardExpenseAllocation.objects.filter(bank_transaction__user=request.user).filter(Q(bank_transaction__in=bank)|Q(card_expense__in=expense)).select_related('bank_transaction','card_expense')]),
-            ('Extractos',['id','tarjeta','inicio','corte','moneda','saldo_anterior','saldo_cierre','compras_resumen','pagos_resumen','revisado','observaciones'],
-             [(st.pk,str(st.card),st.period_start,st.period_end,st.currency,st.opening_balance,st.closing_balance,st.purchases_total,st.payments_total,st.reviewed,'; '.join(st.validation_notes)) for st in statements]),
+            ('Extractos',['id','tarjeta','inicio','corte','moneda','saldo_anterior','saldo_cierre','compras_resumen','pagos_resumen','revisado','observaciones','numero_extracto'],
+             [(st.pk,str(st.card),st.period_start,st.period_end,st.currency,st.opening_balance,st.closing_balance,st.purchases_total,st.payments_total,st.reviewed,'; '.join(st.validation_notes),st.statement_number) for st in statements]),
             ('Detalle extractos',['extracto_id','movimiento_id','fecha_compra','valor_original','valor_a_pagar','saldo_pendiente','cuota','cuotas','pagina_pdf'],
              [(line.statement_id,line.movement_id,line.movement.date,line.movement.amount,line.billed_amount,line.remaining_balance,line.installment,line.installments,line.source_page) for line in CardStatementLine.objects.filter(statement__in=statements).select_related('movement').order_by('statement_id','pk')]),
             ('Credito vivienda',['id','fecha_pago','banco','cuenta','descripcion','pago','moneda','categoria'],
              [(tx.pk,tx.date,tx.bank,tx.account_last4,tx.description,abs(tx.amount),tx.currency,'Gastos de casa') for tx in housing_payments]),
             ('Educacion cuentas',['id','fecha_pago','banco','cuenta','descripcion','pago','moneda','categoria'],
              [(tx.pk,tx.date,tx.bank,tx.account_last4,tx.description,abs(tx.amount),tx.currency,'Educación') for tx in education_payments]),
-            ('Alcance',['campo','valor'], [('mes',month or 'Todos'),('moneda',currency),('tarjeta',selected or 'Todas'),('categoria',category or 'Todas'),('comercio',merchant or 'Todos'),('consumos','Filtrados por fecha de compra; valor original sin repetir cuotas'),('extractos','Filtrados por fecha de corte; detalle completo del extracto'),('conciliaciones','Incluye los cruces de pagos o abonos seleccionados, aunque su contraparte sea de otro mes')]),
+            ('Alcance',['campo','valor'], [('mes',month or 'Todos'),('moneda',currency),('tarjeta',selected or 'Todas'),('categoria',category or 'Todas'),('comercio',merchant or 'Todos'),('consumos','Filtrados por fecha de compra; valor original sin repetir cuotas'),('numero_extracto',statement_number or 'Todos'),('extractos','Filtrados por fecha de corte y número de documento. El número solo se aplica a Extractos y Detalle extractos.'),('conciliaciones','Incluye los cruces de pagos o abonos seleccionados, aunque su contraparte sea de otro mes')]),
         ]
         return workbook_response(sheets,'tarjetas_y_conciliaciones.xlsx')
     categories=[dict(row,label=dict(CardMovement.CATEGORIES).get(row['category'],row['category'])) for row in expense.values('category').annotate(total=Sum('amount')).order_by('-total')]
@@ -137,6 +140,7 @@ def cards(request):
         'categories':categories,'merchants':merchants,'category_choices':CardMovement.CATEGORIES,
         'entries':Paginator(expense.order_by('-date','-pk'),40).get_page(request.GET.get('page')),
         'statements':Paginator(statements,12).get_page(request.GET.get('statement_page')),
+        'statement_number':statement_number,
         'pending_banks':Paginator(bank_list,30).get_page(request.GET.get('bank_page')),
         'pending_card_payments':Paginator(payments,30).get_page(request.GET.get('payment_page')),
         'pending_bank_count':len(bank_list),'pending_card_count':len(payments),

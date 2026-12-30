@@ -148,6 +148,7 @@ class CreditCard(models.Model):
 
 class CardStatement(models.Model):
     card = models.ForeignKey(CreditCard, on_delete=models.CASCADE, related_name="statements")
+    statement_number = models.CharField(max_length=40, blank=True)
     period_start = models.DateField()
     period_end = models.DateField()
     due_date = models.DateField(null=True, blank=True)
@@ -173,7 +174,8 @@ class CardMovement(models.Model):
              ("advance", "Avance"), ("adjustment", "Ajuste")]
     CATEGORIES = [("restaurantes", "Restaurantes"), ("mercado", "Supermercados"),
                   ("compras", "Compras"), ("tecnologia", "Tecnología y suscripciones"),
-                  ("transporte", "Transporte y combustible"), ("viajes", "Viajes y alojamiento"),
+                  ("transporte", "Transporte"), ("carro", "Carro"), ("mascota", "Mascota"),
+                  ("viajes", "Viajes y alojamiento"),
                   ("salud", "Salud"), ("educacion", "Educación"), ("entretenimiento", "Entretenimiento"),
                   ("hogar", "Gastos de casa"), ("servicios", "Servicios públicos"), ("financieros", "Costos financieros"),
                   ("otros", "Otros / por clasificar")]

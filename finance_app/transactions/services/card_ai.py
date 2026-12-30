@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import os
+import re
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -25,7 +26,7 @@ def parse_card_images(path,passwords=()):
         'billed_amount':nullable_number,'remaining_balance':nullable_number,
         'installment':{'type':['integer','null']},'installments':{'type':['integer','null']},
     }
-    fields={'bank':nullable_text,'last4':nullable_text,'period_start':nullable_text,'period_end':nullable_text,
+    fields={'bank':nullable_text,'last4':nullable_text,'statement_number':nullable_text,'period_start':nullable_text,'period_end':nullable_text,
             'currency':nullable_text,'opening_balance':nullable_number,'closing_balance':nullable_number,
             'purchases_total':nullable_number,'payments_total':nullable_number,
             'rows':{'type':'array','items':{'type':'object','properties':row_fields,'required':list(row_fields),'additionalProperties':False}}}
@@ -42,6 +43,9 @@ A zero amount-to-pay does not mean the original purchase was zero: it may alread
 Do not count summary totals as transactions. Exception: an interest/fee charge present ONLY in the summary must be returned once on the closing date.
 Keep original descriptions, authorization references and original purchase dates. Do not append original USD values to a COP amount.
 Return bank, last4, period dates (ISO), currency and summary balances when visible; otherwise null.
+For Banco de Bogotá, use "Tarjeta Número" for last4. The "Nro." identifier with 10 digits, TC and 10 digits
+is statement_number only. Otherwise return null for statement_number. Never return a full card number.
+SEG DEUD and GMF are positive fee and tax charges respectively, even when the term and rate are zero.
 Bank names must be Davivienda or Banco de Bogotá when applicable. Never guess missing amounts.
 Context from previous pages: '''+json.dumps(metadata,default=str)
         result=client.responses.create(model=os.getenv('OPENAI_PDF_MODEL','gpt-6-luna'),store=False,
@@ -49,9 +53,11 @@ Context from previous pages: '''+json.dumps(metadata,default=str)
             text={'format':{'type':'json_schema','name':'card_statement','strict':True,'schema':schema}})
         if result.status!='completed':raise ValueError('La lectura de la tarjeta quedó incompleta; no se importó.')
         data=json.loads(result.output_text)
+        document=(data.get('statement_number') or '').strip().upper()
+        data['statement_number']=document if re.fullmatch(r'\d{10}TC\d{10}',document) else None
         for key,value in data.items():
             if key!='rows' and value is not None:
-                if key in {'bank','last4','period_start','period_end','currency'} and key in metadata and metadata[key]!=value:
+                if key in {'bank','last4','statement_number','period_start','period_end','currency'} and key in metadata and metadata[key]!=value:
                     raise ValueError('El PDF contiene más de una tarjeta o período. Carga cada extracto por separado.')
                 metadata.setdefault(key,value)
         for row in data['rows']:

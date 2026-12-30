@@ -16,6 +16,18 @@ from finance_app.transactions.models import CardMovement, CardStatement, CardSta
 ZERO = Decimal('0.00')
 MONTHS = {'ene':1,'jan':1,'feb':2,'mar':3,'abr':4,'apr':4,'may':5,'jun':6,'jul':7,'ago':8,'aug':8,'sep':9,'oct':10,'nov':11,'dic':12,'dec':12}
 NUM = r'-?\d[\d,]*(?:\.\d{1,2})?'
+PET_MERCHANT = re.compile(
+    r'\b(?:mascotas?|veterinari[ao]s?|agrocampo|laika|movet|guau station|perros y gatos|'
+    r'pet ?(?:shop|store|center|market|city|co|smart)|pet food|peluqueria canina|'
+    r'alimentos? para (?:perros|gatos)|purina|royal canin)\b'
+)
+CAR_MERCHANT = re.compile(
+    r'\b(?:carro|automovil(?:es)?|automotriz|parqueaderos?|parking|estacionamientos?|'
+    r'peajes?|facilpass|flypass|gasolina|combustible|terpel|primax|texaco|eds|estacion de servicio|'
+    r'soat|soaty|tecnomecanica|tecno mecanica|cda del siete|servicios vehicul(?:ares)?|'
+    r'llantas?|tullanta|autopartes|autorepuestos|taller mecanico|cambio de aceite|'
+    r'lavadero de (?:autos|carros)|autolavado|car ?wash|inver wash|triana garage)\b'
+)
 
 
 def cash(text):
@@ -36,6 +48,10 @@ def household_category(description, kind='purchase'):
     text=normalize(description)
     if is_education_payment(description):
         return 'educacion'
+    if PET_MERCHANT.search(text):
+        return 'mascota'
+    if CAR_MERCHANT.search(text):
+        return 'carro'
     if re.search(r'\b(?:droguerias?|drogarias?|drogas|drog|farmacias?|farmatodo|farma)\b',text):
         return 'salud'
     if re.search(r'\boxxo(?:\b|\d)',text):
@@ -78,7 +94,7 @@ def merchant_category(description, kind='purchase'):
         ('','restaurantes',r'restaur|crepes|waffles|taqueria|dominos|pizza|kfc|mcdonald|burger|starbucks|coffipan|tanuki|el corral|colmill|pub|sushi'),
         ('','mercado',r'supermerc|olaya|tienda d1|ara\b|exito|carulla|jumbo|carnes|pricesmart'),
         ('','salud',r'drogas|farmatodo|farmacia|medicina|eps\b|\bips\b|salud'),
-        ('','transporte',r'parking|parqueadero|gasolina|terpel|primax|eds\b|cabify|peaje'),
+        ('','transporte',r'\b(?:cabify|taxi|taxis|transmilenio)\b'),
         ('','viajes',r'hotel|avianca|latam|booking|airbnb|wingo|aerolinea'),
         ('','servicios',r'comcel|telmex|movistar|claro|acueducto|enel|gas natural'),
         ('','compras',r'falabella|wish|aliexpress|temu|arturo calle|zara|h&m|decathlon'),
@@ -93,8 +109,9 @@ def movement_kind(description):
     if re.match(r'^pago(?:$|\s+(?:banca|por|tarjeta|pse|efectivo|debito|recibido))',text):return 'payment'
     if re.search(r'devoluc|reversion|reverso|anulacion|nota credito|^abono',text):return 'refund'
     if 'interes' in text:return 'interest'
-    if re.search(r'cuota.*manejo|seguro|comision|otros cargos',text):return 'fee'
-    if re.search(r'\biva\b|\bimpuesto\b|gravamen',text):return 'tax'
+    if re.search(r'cuota.*manejo|\bseg deud|comision|otros cargos',text):return 'fee'
+    if 'seguro' in text and not (CAR_MERCHANT.search(text) or PET_MERCHANT.search(text)):return 'fee'
+    if re.search(r'\biva\b|\bimpuesto\b|gravamen|\bgmf\b',text):return 'tax'
     if 'avance' in text:return 'advance'
     return 'purchase'
 
@@ -104,10 +121,31 @@ def _summary(text, pattern, dollar=True, last=False):
     return cash(matches[-1] if last else matches[0]) if matches else None
 
 
+def _bogota_charges(text, end, rows, notes):
+    # The right-hand "Pago total" column includes fees already itemised in the table.
+    groups = [
+        (r'Intereses Corrientes', 'Intereses corrientes', 'interest', {'interest'}),
+        (r'Intereses de Mora', 'Intereses de mora', 'interest', {'interest'}),
+        (r'Otros cargos y d[eé]bitos', 'Otros cargos y débitos', 'fee', {'fee', 'tax'}),
+    ]
+    for pattern, label, kind, kinds in groups:
+        total = _summary(text, r'\+\s*'+pattern+r'\s*\(\d\)', False, True)
+        if total is None:
+            continue
+        detail = sum((r['amount'] for r in rows if r['kind'] in kinds and
+                      (kind != 'interest' or ('mora' in normalize(r['description'])) == ('mora' in label))), ZERO)
+        remainder = total - detail
+        if remainder > 0:
+            rows.append(dict(date=end, description=label, reference='summary-'+pattern,
+                             amount=remainder, kind=kind, billed_amount=remainder, source_page=1))
+        elif remainder < 0:
+            notes.append(f'{label} en el detalle ({detail}) superan el resumen ({total}). Revisa el PDF.')
+
+
 def parse_card_pages(pages):
     text='\n'.join(pages)
     ntext=normalize(text)
-    rows=[];notes=[]
+    rows=[];notes=[];statement_number=''
     modern='detalle de movimientos del mes' in ntext
     dav='davivienda' in ntext or modern
     bank='Davivienda' if dav else 'Banco de Bogotá'
@@ -167,9 +205,13 @@ def parse_card_pages(pages):
                         before=tail.split('$')[0].strip();match=re.match(r'(.+?)\s+(\d{4,})$',before)
                         if match:rows.append(dict(date=when,description=match[1].strip(),reference=match[2],amount=cash(values[0]),kind=movement_kind(match[1]),billed_amount=cash(values[0]),source_page=page_no))
     else:
-        card=re.search(r'Tarjeta\s+N[uú]mero\s+(\d{12,19})',text,re.I)
+        # "Nro. …TC…" is a document identifier, never the card number.
+        document=re.search(r'\bNro\.?\s*(\d{10}TC\d{10})\b',text,re.I)
+        if document:statement_number=document[1].upper()
+        card=re.search(r'Tarjeta\s+N[uú]mero\s+((?:[\d*X][ ]*){12,19})(?!\d)',text,re.I)
         if not card:raise ValueError('No se reconoce un extracto de tarjeta de crédito.')
-        last4=card[1][-4:]
+        last4=card[1].replace(' ','')[-4:]
+        if not last4.isdigit():raise ValueError('No se identifica la terminación de la tarjeta.')
         end_match=re.search(r'Fecha\s+Facturaci[oó]n[^\n]*\n\s*(\d{2}/\d{2}/\d{4})',text,re.I)
         if not end_match:
             dates=re.findall(r'\b\d{2}/\d{2}/\d{4}\b',text[:4500]);end_raw=dates[0] if dates else ''
@@ -185,28 +227,37 @@ def parse_card_pages(pages):
                 d,mo,y=map(int,m[3].split('/'));when=date(y,mo,d);pd,pm,py=map(int,m[4].split('/'));processed=date(py,pm,pd);desc=m[2].strip();nums=m[6].split()
                 if len(nums)<5:raise ValueError('Fila incompleta Banco de Bogotá.')
                 amount=cash(nums[0]);kind=movement_kind(desc)
-                if kind=='purchase' and int(m[5])==0 and Decimal(nums[1])==0:kind='refund'
+                if kind=='purchase' and int(m[5])==0 and Decimal(nums[1])==0:
+                    if cash(nums[2])==ZERO:
+                        kind='refund'
+                    else:
+                        kind='fee'
+                        notes.append(f'Cargo sin plazo con cuota facturada, comprobante {m[1]}. Verifica el concepto.')
                 if kind in {'payment','refund'}:amount=-abs(amount)
                 rows.append(dict(date=when,processed_date=processed,description=desc,reference=m[1],amount=amount,kind=kind,billed_amount=cash(nums[2]),remaining_balance=cash(nums[4]),installments=int(m[5]),source_page=page_no))
         opening=_summary(text,r'Saldo Anterior',False)
         closing=_summary(text,r'=\s*Pago Total',False)
         purchases=_summary(text,r'\+\s*Compras',False,True)
         payments=_summary(text,r'-\s*Pagos y Cr[eé]ditos',False)
-        # Charges reported only in the summary are separate from principal purchases.
-        for label,kind in [(r'Intereses Corrientes','interest'),(r'Intereses de Mora','interest'),(r'Otros cargos y d[eé]bitos','fee')]:
-            charge=_summary(text,r'\+\s*'+label+r'\s*\(\d\)',False,True)
-            if charge and charge>0:rows.append(dict(date=end,description=re.sub(r'\[.*?\]','',label).replace('\\',''),reference='summary-'+label,amount=charge,kind=kind,billed_amount=charge,source_page=1))
+        _bogota_charges(text,end,rows,notes)
     if not rows and not (purchases == ZERO and payments == ZERO and opening == closing):
         raise ValueError('No se encontraron movimientos legibles en el extracto.')
     if start>end:raise ValueError('Período del extracto inválido.')
     paid=sum((-r['amount'] for r in rows if r['kind']=='payment'),ZERO)
     credited=sum((-r['amount'] for r in rows if r['kind']=='refund'),ZERO)
-    if payments is not None and abs(payments-paid-(credited if bank=='Banco de Bogotá' else ZERO))>Decimal('2'):
-        notes.append(f'Pagos del resumen {payments} y filas de pagos {paid} no coinciden; revisa abonos/devoluciones o filas faltantes.')
+    identified=paid if dav else paid+credited
+    if payments is not None and abs(payments-identified)>Decimal('2'):
+        notes.append(f'Pagos y créditos del resumen {payments}, identificados {identified}. Revisa los abonos y devoluciones.')
     purchased=sum((r['amount'] for r in rows if r['kind']=='purchase' and start<=r.get('processed_date',r['date'])<=end),ZERO)
+    if not dav and purchases is not None:
+        # The actual cut-off can move by a few days. Include early rows only if
+        # the total confirms them. Do not change the original purchase dates.
+        full_detail=sum((r['amount'] for r in rows if r['kind']=='purchase'),ZERO)
+        if abs(full_detail-purchases)<=Decimal('2'):
+            purchased=full_detail
     if purchases is not None and abs(purchases-purchased)>Decimal('2'):
-        notes.append(f'Compras del resumen {purchases} y compras del período identificadas {purchased}; puede haber cargos de otro corte o filas por revisar.')
-    return dict(bank=bank,last4=last4,period_start=start,period_end=end,currency='COP',opening_balance=opening,closing_balance=closing,purchases_total=purchases,payments_total=payments,validation_notes=notes,rows=rows)
+        notes.append(f'Compras del resumen {purchases}, identificadas {purchased}. Diferencia de {abs(purchases-purchased)}. Verifica el detalle y las fechas de corte.')
+    return dict(bank=bank,last4=last4,statement_number=statement_number,period_start=start,period_end=end,currency='COP',opening_balance=opening,closing_balance=closing,purchases_total=purchases,payments_total=payments,validation_notes=notes,rows=rows)
 
 
 def read_card_pdf(path,passwords=()):
@@ -225,6 +276,13 @@ def read_card_pdf(path,passwords=()):
 @transaction.atomic
 def store_card_statement(user,path,parsed,refresh=False):
     content_hash=hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    if not refresh:
+        previous=CardStatement.objects.filter(card__user=user,file_hash=content_hash,period_end=parsed['period_end'],currency=parsed['currency']).first()
+        if previous:
+            if parsed.get('statement_number') and not previous.statement_number:
+                previous.statement_number=parsed['statement_number']
+                previous.save(update_fields=['statement_number'])
+            return previous,False
     card,_=CreditCard.objects.get_or_create(user=user,bank=parsed['bank'],last4=parsed['last4'])
     existing=CardStatement.objects.filter(card=card,period_start=parsed['period_start'],period_end=parsed['period_end'],currency=parsed['currency']).first()
     if existing and not refresh:return existing,False

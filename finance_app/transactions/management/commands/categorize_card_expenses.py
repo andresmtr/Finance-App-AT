@@ -13,7 +13,7 @@ from finance_app.transactions.services.card_statements import household_category
 
 
 class Command(BaseCommand):
-    help='Review or apply requested pharmacy, OXXO, utility, household and education categories; keep amounts and allocations unchanged.'
+    help='Revisar o aplicar reglas de consumo incluidas Carro y Mascota, conservando categorías manuales y conciliaciones.'
 
     def add_arguments(self,parser):
         parser.add_argument('--apply',action='store_true')
@@ -21,7 +21,7 @@ class Command(BaseCommand):
 
     def handle(self,*args,**options):
         changes=[]
-        for movement in CardMovement.objects.filter(kind__in=['purchase','refund']).order_by('pk').iterator():
+        for movement in CardMovement.objects.filter(kind__in=['purchase','refund'],manually_classified=False).order_by('pk').iterator():
             target=household_category(movement.description,movement.kind) or household_category(movement.merchant,movement.kind)
             if target and target!=movement.category:
                 changes.append({'id':movement.pk,'before':movement.category,'after':target,'amount':str(movement.amount),'merchant':movement.merchant,'description':movement.description})
@@ -35,7 +35,7 @@ class Command(BaseCommand):
             with sqlite3.connect(str(database['NAME'])) as source,sqlite3.connect(str(backup)) as target:source.backup(target)
             with transaction.atomic():
                 for change in changes:
-                    count=CardMovement.objects.filter(pk=change['id'],category=change['before'],amount=change['amount'],description=change['description'],merchant=change['merchant']).update(category=change['after'])
+                    count=CardMovement.objects.filter(pk=change['id'],manually_classified=False,category=change['before'],amount=change['amount'],description=change['description'],merchant=change['merchant']).update(category=change['after'])
                     if count!=1:raise CommandError('Un movimiento cambió durante la revisión; se revirtieron las categorías.')
             report.update(applied=True,backup=str(backup));path.write_text(json.dumps(report,ensure_ascii=False,indent=2))
         self.stdout.write(f'{len(changes)} category changes; applied={report["applied"]}. Report: {path}')
